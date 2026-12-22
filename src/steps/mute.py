@@ -3,7 +3,7 @@ profanity-hush — Step 5: mute dialog stem
 
 Reads the word-list matches already flagged by Step 4b's flag phase
 (matches.json) and, if present, the human review overrides (review.json),
-then builds an ffmpeg `volume` filter that silences every approved
+then builds ffmpeg `volume` filter(s) that silence every approved
 interval in the dialog stem.
 
 This step deliberately does NOT call steps/matching.py or re-scan the
@@ -40,9 +40,14 @@ Logic:
      match from step 1 is muted as-is.
   3. Pad every remaining interval by censoring.padding_ms on each side.
   4. Merge overlapping/touching padded intervals.
-  5. method: mute (v1's only implemented method) -- build an ffmpeg
-     `volume` filter:
+  5. method: mute (v1's only implemented method) -- build ffmpeg `volume`
+     filter(s). Each filter silences up to censoring.max_intervals_per_filter
+     intervals:
        volume=enable='between(t,s1,e1)+between(t,s2,e2)+...':volume=0
+     When there are more merged intervals than that, they are split across
+     several such filters chained with commas inside the SAME single ffmpeg
+     run -- see _build_mute_filter() for why one big expression can't be
+     used. The output is sample-for-sample identical either way.
      method: beep -- not yet implemented in v1 (Phase 4 polish item; see
      design doc §10) -- raises a clear, actionable error rather than
      silently falling back to mute or producing an output that's actually
@@ -55,15 +60,16 @@ Logic:
      workflow (§13.4).
   7. Persist both filenames to job.json's "mute" block ("files":
      {"dialog_censored", "censor_log"}), alongside the method/padding/
-     candidate stats it already recorded, plus dialog_censored.wav's own
-     duration + sha256 (dialog_censored_sha256) -- the write-time half
-     of the same integrity check dialog.wav gets on the way in (see
-     utils.verify_and_hash_before_publish()), so steps/recombine.py can
-     verify dialog_censored.wav wasn't corrupted or replaced if it's
-     consumed much later via --redo-step 6_recombine (which cascades
-     forward to 6b_encode/7_mux but does not itself touch 5_mute, so
-     dialog_censored.wav may be old at that point even though this run
-     is fresh).
+     candidate stats it already recorded (plus how many volume filters the
+     intervals were split across, and the per-filter limit in effect), plus
+     dialog_censored.wav's own duration + sha256 (dialog_censored_sha256) --
+     the write-time half of the same integrity check dialog.wav gets on the
+     way in (see utils.verify_and_hash_before_publish()), so
+     steps/recombine.py can verify dialog_censored.wav wasn't corrupted or
+     replaced if it's consumed much later via --redo-step 6_recombine
+     (which cascades forward to 6b_encode/7_mux but does not itself touch
+     5_mute, so dialog_censored.wav may be old at that point even though
+     this run is fresh).
 
 If zero intervals remain after overrides (no candidates were flagged, or
 every candidate was rejected), dialog_censored.wav is a plain copy of
@@ -98,6 +104,7 @@ from pathlib import Path
 from typing import Optional
 
 from utils import (
+    ConfigError,
     cfg_get,
     fmt_size,
     fmt_timestamp,
@@ -110,6 +117,52 @@ from utils import (
     verify_stem_before_reuse,
     write_job,
 )
+
+
+# Hard ceiling for censoring.max_intervals_per_filter. ffmpeg's expression
+# parser (libavutil/eval.c, used for EVERY filter's enable= option) refuses
+# an expression tree deeper than MAX_DEPTH = 100 -- a compile-time constant,
+# not something any ffmpeg option or environment variable can change. The
+# cap was added in the 7.1 branch at 7.1.4 (the python:3.11-slim image's
+# Debian suite shipped 7.1.5), and older builds have no cap at all, which is
+# how this stayed invisible until a film produced more than 100 merged
+# intervals. "between(...)+between(...)+..." is a left-leaning tree that
+# nests one level per term, so 100 terms is the most one expression can
+# hold; the 101st makes the parser return an error that libavfilter reports
+# as the misleading "Cannot allocate memory" (exit 244 / ENOMEM). Verified
+# directly against the n7.1.5 parser: 100 terms parse, 101 do not.
+_EXPR_MAX_TERMS = 100
+
+
+def max_intervals_per_filter(cfg: dict) -> int:
+    """
+    Resolve and validate censoring.max_intervals_per_filter: how many
+    between() terms _build_mute_filter() packs into one volume filter.
+
+    Must be an integer in [1, _EXPR_MAX_TERMS]. Lower is always safe (it
+    just means more chained filters); above the ceiling would reintroduce
+    the ffmpeg failure described at _EXPR_MAX_TERMS. A bool is rejected
+    explicitly (YAML `true` would otherwise pass an isinstance(int) check
+    as 1), as is a float like 50.0 -- an interval count is a whole number.
+    """
+    value = cfg_get(cfg, "censoring", "max_intervals_per_filter")
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= _EXPR_MAX_TERMS:
+        raise ConfigError(
+            f"censoring.max_intervals_per_filter must be a whole number from "
+            f"1 to {_EXPR_MAX_TERMS} (ffmpeg's expression parser can't hold "
+            f"more than {_EXPR_MAX_TERMS} terms in one filter), got {value!r}."
+        )
+    return value
+
+
+def validate_mute_config(cfg: dict) -> None:
+    """
+    Fail-fast check of this step's own settings, for pipeline.py's startup
+    validation (next to validate_hush_config()/validate_alignment_engines()),
+    so a bad value is reported in the first second of a run rather than at
+    Step 5, hours in. mute() calls the same check itself as a safety net.
+    """
+    max_intervals_per_filter(cfg)
 
 
 def mute(
@@ -174,6 +227,7 @@ def mute(
 
     method     = cfg_get(cfg, "censoring", "method")
     padding_ms = float(cfg_get(cfg, "censoring", "padding_ms"))
+    max_per_filter = max_intervals_per_filter(cfg)
 
     log.info("Step 5 — mute dialog stem  (method=%s, padding=%.0fms)", method, padding_ms)
 
@@ -186,6 +240,7 @@ def mute(
         matches, review_path, padding_ms, log,
     )
 
+    n_filters = 0
     if not intervals:
         log.warning("  No intervals to mute — copying dialog.wav unmodified.")
         shutil.copyfile(dialog_path, censored_out)
@@ -195,12 +250,19 @@ def mute(
         log.info("  %d raw interval(s) → %d after merging overlaps.", len(intervals), len(merged))
 
         if method == "mute":
-            enable_expr = "+".join(f"between(t,{s:.4f},{e:.4f})" for s, e in merged)
+            audio_filter, n_filters = _build_mute_filter(merged, max_per_filter)
+            if n_filters > 1:
+                log.info(
+                    "  %d interval(s) split across %d chained volume filter(s) "
+                    "(at most %d each -- ffmpeg's expression parser can't hold "
+                    "more than %d terms in one).",
+                    len(merged), n_filters, max_per_filter, _EXPR_MAX_TERMS,
+                )
             run_cmd(
                 [
                     "ffmpeg", "-hide_banner", "-loglevel", "error",
                     "-y", "-i", str(dialog_path),
-                    "-af", f"volume=enable='{enable_expr}':volume=0",
+                    "-af", audio_filter,
                     "-c:a", "pcm_s16le",
                     str(censored_out),
                 ],
@@ -238,6 +300,8 @@ def mute(
         "skipped":         n_skipped,
         "added":           n_added,
         "muted_intervals": len(merged),
+        "volume_filters":  n_filters,
+        "max_intervals_per_filter": max_per_filter,
         "files": {
             "dialog_censored": censored_out.name,
             "censor_log":      censor_log_out.name,
@@ -252,6 +316,48 @@ def mute(
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
+
+def _build_mute_filter(
+    merged: list[tuple[float, float]],
+    max_per_filter: int,
+) -> tuple[str, int]:
+    """
+    Build the ffmpeg -af string that silences every interval in `merged`,
+    as one `volume` filter per batch of at most max_per_filter intervals,
+    chained with commas:
+
+      volume=enable='between(t,s1,e1)+...+between(t,sN,eN)':volume=0,
+      volume=enable='between(t,sN+1,eN+1)+...':volume=0, ...
+
+    Why not one filter with every interval in a single enable= expression
+    (what this step did originally): see _EXPR_MAX_TERMS -- ffmpeg's
+    expression parser caps tree depth at 100, so one expression holds at
+    most 100 between() terms, and a film with more merged intervals than
+    that failed Step 5 outright on ffmpeg >= 7.1.4.
+
+    Chaining stays within ONE ffmpeg run (not one run per batch), so the
+    audio is decoded and written once. A volume filter outside its enable=
+    window passes frames through untouched, and the batches are disjoint,
+    so every sample is either silenced by exactly one filter or left
+    exactly as it was -- verified byte-identical to the single-expression
+    form (on an ffmpeg old enough to accept it) for batch sizes 10/25/50.
+
+    `merged` must already be sorted/merged (see _merge_intervals()); batches
+    are taken in order, but correctness doesn't depend on that -- every
+    interval lands in exactly one batch either way.
+
+    Returns (filter_string, number_of_filters). `merged` must be non-empty.
+    """
+    if max_per_filter < 1:
+        raise ValueError(f"max_per_filter must be >= 1, got {max_per_filter}")
+
+    filters = []
+    for i in range(0, len(merged), max_per_filter):
+        batch = merged[i:i + max_per_filter]
+        expr = "+".join(f"between(t,{s:.4f},{e:.4f})" for s, e in batch)
+        filters.append(f"volume=enable='{expr}':volume=0")
+    return ",".join(filters), len(filters)
+
 
 def _resolve_intervals(
     matches: list[dict],

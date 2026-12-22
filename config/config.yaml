@@ -510,6 +510,28 @@ censoring:
   # decrease if adjacent words are accidentally muted.
   padding_ms: 50
 
+  # Step 5 (method: mute). The most muted intervals packed into ONE ffmpeg
+  # `volume` filter. A film with more merged intervals than this has them
+  # split across several `volume` filters chained together in the SAME
+  # single ffmpeg run -- the audio that comes out is identical either way,
+  # so this is a safety limit, not a quality setting.
+  #
+  # Why a limit exists at all: every interval is one between(t,start,end)
+  # term in the filter's enable= expression, and ffmpeg's expression parser
+  # refuses an expression nested more than 100 levels deep. That depth is a
+  # compile-time constant (MAX_DEPTH in libavutil/eval.c) -- no ffmpeg
+  # option or environment variable can raise it. "a+b+c+..." nests one level
+  # per term, so one expression holds at most 100 intervals; the 101st makes
+  # ffmpeg fail with a misleading "Cannot allocate memory" (exit 244).
+  # Older ffmpeg builds have no such cap; the one in the image today
+  # (Debian's 7.1.5) does, which is how a film with 111 intervals hit it.
+  #
+  # Allowed range: whole numbers from 1 to 100. Lower is always safe (it only
+  # means more, smaller filters); 50 leaves a wide margin below the ceiling.
+  # There is no reason to raise it. Checked at startup -- a value outside
+  # the range fails the run before Step 1a.
+  max_intervals_per_filter: 50
+
   # Path to the word list file inside the container.
   # This should not need to change; word_list.txt lives in /config.
   word_list: /config/word_list.txt
